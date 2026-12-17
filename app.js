@@ -550,6 +550,55 @@ const notify = (message, tone = "success") => {
 const norm = (s) => (s || "").trim().toLowerCase();
 const findService = (name) =>
   state.services.find((sv) => norm(sv.name) === norm(name));
+const esc = (s) =>
+  String(s ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const codeOf = (name) => (/^\s*\((\d+)\)/.exec(name || "") || [])[1] || null;
+const stripCode = (name) => (name || "").replace(/^\s*\(\d+\)\s*/, "");
+const loose = (s) =>
+  norm(s)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ");
+/* Lê a lista colada do sistema do setor. Cada linha no formato
+   "(138) Edição de imagem (5x)". O código entre parênteses identifica o
+   serviço; sem código, tenta pelo nome. Sem "(Nx)", a quantidade é 1.
+   Serviços repetidos na lista são somados. */
+function parsePastedList(text) {
+  const items = [],
+    unknown = [],
+    byId = {};
+  (text || "").split(/\r?\n/).forEach((raw) => {
+    const line = raw.trim();
+    if (!line) return;
+    const m = /^(?:\((\d+)\)\s*)?(.*?)\s*(?:\((\d+)\s*x\))?\s*$/i.exec(line);
+    const code = m[1] || null,
+      label = m[2].trim(),
+      quantity = m[3] ? Number(m[3]) : 1;
+    let service = code
+      ? state.services.find((sv) => codeOf(sv.name) === code)
+      : null;
+    if (!service && label)
+      service = state.services.find(
+        (sv) => loose(stripCode(sv.name)) === loose(label),
+      );
+    if (!service || quantity < 1) {
+      unknown.push(line);
+      return;
+    }
+    if (byId[service.id]) byId[service.id].quantity += quantity;
+    else {
+      byId[service.id] = { service, quantity };
+      items.push(byId[service.id]);
+    }
+  });
+  return { items, unknown };
+}
 const monthStatus = (key) => {
   const cur = monthKey(new Date());
   return key === cur ? "current" : key > cur ? "future" : "past";
@@ -581,6 +630,27 @@ function render() {
         ? matchedService.level
         : 0;
   const unit = level ? rateAt(level, today()) : 0;
+  const pasted =
+    registerMode === "lista" ? parsePastedList($("pasteInput").value) : null;
+  const pastedTotal = pasted
+    ? pasted.items.reduce(
+        (s, it) => s + it.quantity * rateAt(it.service.level, today()),
+        0,
+      )
+    : 0;
+  if (pasted)
+    $("pasteResult").innerHTML =
+      (pasted.items.length
+        ? `<ul class="paste-list">${pasted.items
+            .map((it) => {
+              const u = rateAt(it.service.level, today());
+              return `<li><i class="level-chip level-${it.service.level}">N${it.service.level}</i><span>${esc(it.service.name)}</span><b>${it.quantity} × ${currency(u)}</b><strong>${currency(it.quantity * u)}</strong></li>`;
+            })
+            .join("")}</ul>`
+        : "") +
+      (pasted.unknown.length
+        ? `<div class="paste-unknown"><strong>${pasted.unknown.length === 1 ? "Linha não reconhecida (não será registrada)" : "Linhas não reconhecidas (não serão registradas)"}:</strong>${pasted.unknown.map((l) => `<span>${esc(l)}</span>`).join("")}</div>`
+        : "");
   $("monthLabel").textContent = monthLabel(selectedMonth);
   $("accumulated").textContent = currency(total);
   $("progressText").textContent = `${currency(total)} / ${currency(cap)}`;
@@ -615,16 +685,27 @@ function render() {
     ? monthLabel(best[0])
     : "Ainda sem lançamentos";
   $("previewText").textContent =
-    registerMode === "nivel"
+    registerMode === "lista"
+      ? pasted.items.length
+        ? `${pasted.items.length} serviço${pasted.items.length === 1 ? "" : "s"} · ${pasted.items.reduce((s, it) => s + it.quantity, 0)} unidades`
+        : "Cole a lista de serviços"
+      : registerMode === "nivel"
       ? `${LEVEL_NAMES[level]} × ${qty || 0}`
       : matchedService
         ? `${matchedService.name} (${LEVEL_NAMES[level]}) × ${qty || 0}`
         : $("serviceInput").value
           ? "Serviço não encontrado"
           : "Selecione um serviço";
-  $("previewTotal").textContent = currency(qty * unit);
+  $("previewTotal").textContent = currency(
+    registerMode === "lista" ? pastedTotal : qty * unit,
+  );
   const monthStat = monthStatus(selectedMonth);
-  const validEntry = registerMode === "nivel" ? !!level : !!matchedService;
+  const validEntry =
+    registerMode === "lista"
+      ? pasted.items.length > 0
+      : registerMode === "nivel"
+        ? !!level
+        : !!matchedService;
   $("registerButton").disabled =
     monthStat !== "current" || !isReady() || !validEntry;
   $("readOnlyHint").classList.toggle("hidden", monthStat === "current");
@@ -770,23 +851,63 @@ $("quantity").oninput = render;
 $("level").onchange = render;
 $("quantityServico").oninput = render;
 $("serviceInput").oninput = render;
-$("modeNivelTab").onclick = () => {
-  registerMode = "nivel";
-  $("modeNivelTab").classList.add("active");
-  $("modeServicoTab").classList.remove("active");
-  $("nivelFields").classList.remove("hidden");
-  $("servicoFields").classList.add("hidden");
+$("pasteInput").oninput = render;
+const registerModes = {
+  nivel: ["modeNivelTab", "nivelFields"],
+  servico: ["modeServicoTab", "servicoFields"],
+  lista: ["modeListaTab", "listaFields"],
+};
+const selectRegisterMode = (mode) => {
+  registerMode = mode;
+  Object.entries(registerModes).forEach(([k, [tab, fields]]) => {
+    $(tab).classList.toggle("active", k === mode);
+    $(fields).classList.toggle("hidden", k !== mode);
+  });
   render();
 };
-$("modeServicoTab").onclick = () => {
-  registerMode = "servico";
-  $("modeServicoTab").classList.add("active");
-  $("modeNivelTab").classList.remove("active");
-  $("servicoFields").classList.remove("hidden");
-  $("nivelFields").classList.add("hidden");
+$("modeNivelTab").onclick = () => selectRegisterMode("nivel");
+$("modeServicoTab").onclick = () => selectRegisterMode("servico");
+$("modeListaTab").onclick = () => selectRegisterMode("lista");
+function registerPastedList() {
+  if (monthStatus(selectedMonth) !== "current")
+    return notify("Volte ao mês atual para registrar.", "error");
+  if (!isReady()) return notify("Aguarde a conexão com o Firebase.", "error");
+  const { items, unknown } = parsePastedList($("pasteInput").value);
+  if (!items.length)
+    return notify("Nenhum serviço reconhecido na lista.", "error");
+  const missing = items.find((it) => !rateAt(it.service.level, today()));
+  if (missing)
+    return notify(
+      `Não há valor vigente para o ${LEVEL_NAMES[missing.service.level]}.`,
+      "error",
+    );
+  const batch = writeBatch(db),
+    now = Date.now();
+  items.forEach((it, i) => {
+    const unit = rateAt(it.service.level, today());
+    batch.set(doc(collection(db, COL.launches)), {
+      // milissegundos distintos mantêm a ordem da lista no histórico
+      data: new Date(now + i).toISOString(),
+      nivel: it.service.level,
+      quantidade: it.quantity,
+      valor_unitario: unit,
+      valor_total: it.quantity * unit,
+      servico_id: it.service.id,
+      servico_nome: it.service.name,
+    });
+  });
+  batch.commit().catch(fail);
+  $("pasteInput").value = unknown.join("\n");
+  notify(
+    `${items.length} serviço${items.length === 1 ? "" : "s"} registrado${items.length === 1 ? "" : "s"}.` +
+      (unknown.length
+        ? ` ${unknown.length} linha${unknown.length === 1 ? "" : "s"} não reconhecida${unknown.length === 1 ? "" : "s"} ficou no campo.`
+        : ""),
+  );
   render();
-};
+}
 $("registerButton").onclick = () => {
+  if (registerMode === "lista") return registerPastedList();
   const quantity =
     registerMode === "nivel"
       ? Number($("quantity").value)
